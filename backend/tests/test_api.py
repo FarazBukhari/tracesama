@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.main import create_app
+
+
+def _generate_test_video(path: Path) -> Path:
+    """Create a real 4-second synthetic MP4 with distinct scene changes via ffmpeg."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x111111:s=320x240:d=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=320x240:d=2",
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(path),
+    ]
+    subprocess.run(cmd, check=True, timeout=30)
+    return path
+
+
+def test_health_endpoint(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        outbound_proxy_url="http://127.0.0.1:1056",
+        default_search_provider="mock",
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["outbound_proxy_configured"] is True
+        assert "mock" in body["available_providers"]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_upload_extract_and_mock_reverse_search_flow(tmp_path: Path) -> None:
+    video_path = _generate_test_video(tmp_path / "sample.mp4")
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        outbound_proxy_url="",
+        default_search_provider="mock",
+        probe_matched_durations=False,
+    )
+    app = create_app(settings=settings)
+
+    with TestClient(app) as client:
+        with video_path.open("rb") as fp:
+            extract_resp = client.post(
+                "/jobs/extract",
+                files={"file": ("sample.mp4", fp, "video/mp4")},
+                data={"mode": "interval", "interval_seconds": "1.0", "max_frames": "6"},
+            )
+        assert extract_resp.status_code == 202
+        job_id = extract_resp.json()["id"]
+
+        # TestClient runs FastAPI BackgroundTasks synchronously before returning response
+        job_resp = client.get(f"/jobs/{job_id}")
+        assert job_resp.status_code == 200
+        job = job_resp.json()
+        assert job["status"] == "ready"
+        assert job["deduped_frame_count"] >= 2
+        assert job["input_duration_seconds"] is not None
+        assert job["input_duration_seconds"] >= 3.5
+
+        first_frame = job["frames"][0]
+        img_resp = client.get(first_frame["image_url"])
+        assert img_resp.status_code == 200
+        assert img_resp.headers["content-type"] == "image/jpeg"
+
+        search_resp = client.post(
+            f"/jobs/{job_id}/search",
+            json={"frame_ids": [first_frame["id"]], "provider": "mock"},
+        )
+        assert search_resp.status_code == 202
+
+        done_job = client.get(f"/jobs/{job_id}").json()
+        assert done_job["status"] == "completed"
+        assert len(done_job["matches"]) >= 3
+        # Top result must be an extended cut (matched_duration > input_duration)
+        assert done_job["matches"][0]["is_extended_cut"] is True
+        assert done_job["matches"][0]["duration_delta_seconds"] > 0

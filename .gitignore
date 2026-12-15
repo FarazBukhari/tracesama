@@ -1,0 +1,49 @@
+# Secrets, Auth & Tailscale State
+.env
+.env.*
+!.env.example
+cookies.txt
+backend/cookies.txt
+tailscale-state/
+
+# Runtime SQLite & Temporary Media
+/data/
+/backend/data/
+*.db
+*.db-wal
+*.db-shm
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.part
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/.idea/
+android/*.iml
+android/captures/
+android/.cxx/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

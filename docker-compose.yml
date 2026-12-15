@@ -1,0 +1,51 @@
+services:
+  # Userspace Tailscale sidecar providing a shared local residential exit-node proxy.
+  # Incoming FastAPI traffic on :8000 stays direct; ONLY outbound requests sent to
+  # 127.0.0.1:1056 (HTTP) or 127.0.0.1:1055 (SOCKS5) traverse the Tailscale exit node.
+  # Binding ports strictly to host 127.0.0.1 lets SaveSama on the same host share the
+  # exact same proxy port without exposing it to the public network.
+  tailscale-proxy:
+    image: tailscale/tailscale:latest
+    container_name: tracesama-tailscale-proxy
+    hostname: ${TS_HOSTNAME:-tracesama-proxy}
+    restart: unless-stopped
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:?Set TS_AUTHKEY in .env}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=true
+      # Listen on 0.0.0.0 inside container so both shared-netns services (127.0.0.1:1056)
+      # AND host processes like SaveSama (via host 127.0.0.1:1056 port publish) can reach it.
+      - TS_OUTBOUND_HTTP_PROXY_LISTEN=0.0.0.0:1056
+      - TS_SOCKS5_SERVER=0.0.0.0:1055
+      - TS_EXTRA_ARGS=--exit-node=${TS_EXIT_NODE:?Set TS_EXIT_NODE in .env} --exit-node-allow-lan-access=true
+    volumes:
+      - ./tailscale-state:/var/lib/tailscale
+    ports:
+      # FastAPI API exposed directly on host :8000 (incoming traffic does not use exit node)
+      - "8000:8000"
+      # Shared Tailscale outbound proxy bound strictly to host loopback for SaveSama & local tools
+      - "127.0.0.1:1056:1056"
+      - "127.0.0.1:1055:1055"
+
+  tracesama-backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: tracesama-backend
+    restart: unless-stopped
+    # Shares loopback with tailscale-proxy so OUTBOUND_PROXY_URL=http://127.0.0.1:1056 works directly
+    network_mode: "service:tailscale-proxy"
+    depends_on:
+      - tailscale-proxy
+    env_file:
+      - .env
+    environment:
+      - DATA_DIR=/data
+      - COOKIES_FILE=/data/cookies.txt
+      - OUTBOUND_PROXY_URL=${OUTBOUND_PROXY_URL:-http://127.0.0.1:1056}
+      - FALLBACK_PROXY_URLS=${FALLBACK_PROXY_URLS:-}
+      - ALLOW_DIRECT_FALLBACK=${ALLOW_DIRECT_FALLBACK:-false}
+    volumes:
+      - ./data:/data
+      # Optional: mount a Netscape-format cookies.txt if you need authenticated fetches
+      # - ./cookies.txt:/data/cookies.txt:ro
