@@ -1,21 +1,30 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 import uuid
 from pathlib import Path
 
+import httpx
+
 from app.config import Settings
 from app.db import JobStore
-from app.dedup import deduplicate_keyframes
+from app.dedup import (
+    compare_image_bytes_to_phashes,
+    compute_frame_hashes,
+    deduplicate_keyframes,
+)
 from app.media import (
     MediaPipelineError,
     download_video_url,
     extract_candidate_keyframes,
+    normalize_uploaded_image,
     probe_local_duration,
-    probe_remote_duration,
+    probe_remote_media,
 )
 from app.models import ExtractionMode, JobErrorModel, JobStatus
+from app.network import ProxyResolutionError, execute_via_proxy_chain
 from app.providers.base import ProviderError, ProviderRegistry
 from app.providers.bing_visual import BingVisualSearchProvider
 from app.providers.mock_provider import MockReverseSearchProvider
@@ -215,6 +224,162 @@ class JobRunner:
                 ),
             )
 
+    async def run_image_job(
+        self,
+        job_id: str,
+        *,
+        local_image_path: Path,
+        auto_search: bool = False,
+        requested_provider: str = "auto",
+    ) -> None:
+        """Process a direct image upload into a single hashed keyframe (bypasses ffmpeg)."""
+        work_dir = self.job_dir(job_id)
+        frames_dir = work_dir / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            self.store.update_job(
+                job_id,
+                status=JobStatus.EXTRACTING,
+                stage_label="Normalizing image and computing pHash + dHash",
+                progress=0.45,
+            )
+            frame_id = f"f_{uuid.uuid4().hex[:10]}"
+            final_path = frames_dir / f"{frame_id}.jpg"
+            width, height = await asyncio.to_thread(
+                normalize_uploaded_image, local_image_path, final_path
+            )
+            p_hash, d_hash, _, _ = await asyncio.to_thread(
+                compute_frame_hashes, final_path
+            )
+            self.store.replace_frames(
+                job_id,
+                [
+                    {
+                        "id": frame_id,
+                        "frame_index": 0,
+                        "timestamp_seconds": 0.0,
+                        "phash": str(p_hash),
+                        "dhash": str(d_hash),
+                        "min_hamming_distance": None,
+                        "width": width,
+                        "height": height,
+                        "file_path": final_path,
+                        "selected": True,
+                    }
+                ],
+            )
+            self.store.update_job(
+                job_id,
+                status=JobStatus.READY,
+                stage_label="Image ready for reverse source lookup",
+                raw_frame_count=1,
+                deduped_frame_count=1,
+                progress=1.0,
+                error=None,
+            )
+
+            if auto_search:
+                await self.run_search_job(
+                    job_id,
+                    frame_ids=[frame_id],
+                    requested_provider=requested_provider,
+                    probe_durations=True,
+                )
+        except MediaPipelineError as exc:
+            self.store.update_job(
+                job_id,
+                status=JobStatus.FAILED,
+                stage_label="Image processing failed",
+                progress=1.0,
+                error=JobErrorModel(
+                    code=exc.code,
+                    message=exc.message,
+                    hint=exc.hint,
+                    retryable=exc.retryable,
+                ),
+            )
+        except Exception as exc:
+            self.store.update_job(
+                job_id,
+                status=JobStatus.FAILED,
+                stage_label="Unexpected image error",
+                progress=1.0,
+                error=JobErrorModel(
+                    code="INTERNAL_ERROR",
+                    message=str(exc)[:300],
+                    retryable=True,
+                ),
+            )
+
+    async def download_match_media(
+        self,
+        job_id: str,
+        match_id: str,
+    ) -> tuple[Path, str, str]:
+        """
+        Download a matched source URL (video via yt-dlp through Tailscale proxy,
+        or direct image fallback) and return (local_path, download_filename, media_type).
+        """
+        match = self.store.get_match(job_id, match_id)
+        if match is None:
+            raise MediaPipelineError(
+                code="MATCH_NOT_FOUND",
+                message=f"Match '{match_id}' not found.",
+                retryable=False,
+            )
+
+        dl_dir = self.job_dir(job_id) / "downloads" / match_id
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", match.title).strip("_")[:48] or match.id
+
+        # Check cache first so repeat taps are instant
+        for cached in sorted(dl_dir.glob("asset.*")):
+            if cached.is_file() and cached.stat().st_size > 0:
+                ext = cached.suffix.lower()
+                mime = {
+                    ".mp4": "video/mp4",
+                    ".webm": "video/webm",
+                    ".mkv": "video/x-matroska",
+                    ".png": "image/png",
+                    ".webp": "image/webp",
+                }.get(ext, "image/jpeg")
+                return cached, f"tracesama_{slug}{ext}", mime
+
+        # 1. Try downloading the matched video via yt-dlp routed through outbound proxy
+        try:
+            downloaded = await asyncio.to_thread(
+                download_video_url, match.matched_url, dl_dir, self.settings
+            )
+            ext = downloaded.video_path.suffix.lower() or ".mp4"
+            final_path = dl_dir / f"asset{ext}"
+            shutil.move(str(downloaded.video_path), str(final_path))
+            mime = "video/mp4" if ext == ".mp4" else "application/octet-stream"
+            return final_path, f"tracesama_{slug}{ext}", mime
+        except MediaPipelineError as yt_err:
+            # If the match is a direct image URL (or non-video page with a thumbnail), fetch image
+            candidate_urls = [u for u in (match.matched_url, match.thumbnail_url) if u and u.startswith(("http://", "https://"))]
+            for img_url in candidate_urls:
+                try:
+                    async def _fetch(client: httpx.AsyncClient, _proxy: str | None) -> tuple[bytes, str]:
+                        resp = await client.get(img_url)
+                        resp.raise_for_status()
+                        ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                        return resp.content, ctype
+
+                    data, ctype = await execute_via_proxy_chain(self.settings, _fetch)
+                    if ctype.startswith("image/") and len(data) > 512:
+                        ext = {
+                            "image/png": ".png",
+                            "image/webp": ".webp",
+                        }.get(ctype, ".jpg")
+                        final_path = dl_dir / f"asset{ext}"
+                        final_path.write_bytes(data)
+                        return final_path, f"tracesama_{slug}{ext}", ctype
+                except (ProxyResolutionError, Exception):
+                    continue
+            raise yt_err
+
     async def run_search_job(
         self,
         job_id: str,
@@ -277,7 +442,7 @@ class JobRunner:
                     progress=round(pct, 2),
                 )
 
-            # Optionally probe missing durations on matched video URLs through outbound proxy
+            # Optionally probe liveness, durations, and pHash thumbnail similarity
             should_probe = (
                 probe_durations
                 and self.settings.probe_matched_durations
@@ -287,31 +452,65 @@ class JobRunner:
             if should_probe:
                 self.store.update_job(
                     job_id,
-                    stage_label="Probing matched video durations for extended cuts",
+                    stage_label="Verifying live sources, durations & visual pHash match",
                     progress=0.80,
                 )
+                ref_phashes = [str(f["phash"]) for f in chosen if f.get("phash")]
                 probed_count = 0
                 enriched_hits: list[RawSearchHit] = []
                 for hit in raw_hits:
-                    if (
-                        hit.matched_duration_seconds is None
-                        and probed_count < self.settings.max_duration_probes_per_job
-                    ):
+                    matched_dur = hit.matched_duration_seconds
+                    thumb_url = hit.thumbnail_url
+                    is_playable = hit.is_playable
+                    visual_dist = hit.visual_hamming_distance
+                    is_verified = hit.is_verified_visual
+
+                    if probed_count < self.settings.max_duration_probes_per_job:
                         probed_count += 1
-                        probed_dur = await asyncio.to_thread(
-                            probe_remote_duration, hit.matched_url, self.settings
+                        probe = await asyncio.to_thread(
+                            probe_remote_media, hit.matched_url, self.settings
                         )
-                        if probed_dur is not None:
-                            hit = RawSearchHit(
-                                source_frame_id=hit.source_frame_id,
-                                matched_url=hit.matched_url,
-                                title=hit.title,
-                                provider=hit.provider,
-                                thumbnail_url=hit.thumbnail_url,
-                                matched_duration_seconds=probed_dur,
-                                confidence_note=hit.confidence_note,
-                            )
-                    enriched_hits.append(hit)
+                        if probe.is_playable is not None:
+                            is_playable = probe.is_playable
+                        if matched_dur is None and probe.duration_seconds is not None:
+                            matched_dur = probe.duration_seconds
+                        if not thumb_url and probe.thumbnail_url:
+                            thumb_url = probe.thumbnail_url
+
+                        # Deterministic pHash verification against the matched thumbnail
+                        if thumb_url and thumb_url.startswith(("http://", "https://")):
+                            try:
+                                async def _get_thumb(client: httpx.AsyncClient, _p: str | None) -> bytes:
+                                    r = await client.get(thumb_url)
+                                    r.raise_for_status()
+                                    return r.content
+
+                                thumb_bytes, _, _ = await execute_via_proxy_chain(
+                                    self.settings, _get_thumb
+                                )
+                                dist = await asyncio.to_thread(
+                                    compare_image_bytes_to_phashes, thumb_bytes, ref_phashes
+                                )
+                                if dist is not None:
+                                    visual_dist = dist
+                                    is_verified = dist <= 14
+                            except Exception:
+                                pass
+
+                    enriched_hits.append(
+                        RawSearchHit(
+                            source_frame_id=hit.source_frame_id,
+                            matched_url=hit.matched_url,
+                            title=hit.title,
+                            provider=hit.provider,
+                            thumbnail_url=thumb_url,
+                            matched_duration_seconds=matched_dur,
+                            confidence_note=hit.confidence_note,
+                            is_playable=is_playable,
+                            visual_hamming_distance=visual_dist,
+                            is_verified_visual=is_verified,
+                        )
+                    )
                 raw_hits = enriched_hits
 
             ranked = rank_and_deduplicate_matches(

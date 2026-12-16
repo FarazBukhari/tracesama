@@ -105,3 +105,57 @@ def test_upload_extract_and_mock_reverse_search_flow(tmp_path: Path) -> None:
         # Top result must be an extended cut (matched_duration > input_duration)
         assert done_job["matches"][0]["is_extended_cut"] is True
         assert done_job["matches"][0]["duration_delta_seconds"] > 0
+
+
+def test_direct_image_upload_auto_search_and_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image, ImageDraw
+    from app.media import DownloadedMedia
+
+    img_path = tmp_path / "shot.png"
+    img = Image.new("RGB", (240, 180), color=(20, 30, 40))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([30, 30, 210, 150], fill=(245, 158, 11))
+    img.save(img_path, format="PNG")
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        outbound_proxy_url="",
+        default_search_provider="mock",
+        probe_matched_durations=False,
+    )
+    app = create_app(settings=settings)
+
+    with TestClient(app) as client:
+        with img_path.open("rb") as fp:
+            resp = client.post(
+                "/jobs/extract",
+                files={"file": ("shot.png", fp, "image/png")},
+                data={"auto_search": "true", "provider": "mock"},
+            )
+        assert resp.status_code == 202
+        job_id = resp.json()["id"]
+
+        job = client.get(f"/jobs/{job_id}").json()
+        assert job["source_type"] == "image"
+        assert job["status"] == "completed"
+        assert job["deduped_frame_count"] == 1
+        assert len(job["matches"]) >= 3
+
+        match_id = job["matches"][0]["id"]
+
+        # Stub yt-dlp download so we test the full /download streaming & caching endpoint offline
+        def fake_download(url: str, target_dir: Path, _settings: Settings) -> DownloadedMedia:
+            out = target_dir / "source.mp4"
+            out.write_bytes(b"\x00\x00\x00\x18ftypmp42fakevideo")
+            return DownloadedMedia(
+                video_path=out,
+                title="Stub Video",
+                duration_seconds=42.0,
+                proxy_used=None,
+            )
+
+        monkeypatch.setattr("app.services.jobs.download_video_url", fake_download)
+        dl_resp = client.get(f"/jobs/{job_id}/matches/{match_id}/download")
+        assert dl_resp.status_code == 200
+        assert dl_resp.headers["content-type"] == "video/mp4"
+        assert b"ftypmp42" in dl_resp.content

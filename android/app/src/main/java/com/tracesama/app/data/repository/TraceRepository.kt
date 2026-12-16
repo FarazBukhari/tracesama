@@ -1,7 +1,12 @@
 package com.tracesama.app.data.repository
 
 import android.content.ContentResolver
+import android.content.ContentValues
+import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.tracesama.app.data.local.SettingsDataStore
 import com.tracesama.app.data.local.TraceHistoryDao
@@ -13,16 +18,26 @@ import com.tracesama.app.data.remote.ExtractUrlRequestDto
 import com.tracesama.app.data.remote.HealthDto
 import com.tracesama.app.data.remote.JobResponseDto
 import com.tracesama.app.data.remote.SearchJobRequestDto
+import com.tracesama.app.data.remote.SearchMatchDto
 import com.tracesama.app.data.remote.TraceApiService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+
+data class SavedMediaResult(
+    val displayName: String,
+    val folderLabel: String,
+)
 
 class TraceRepository(
     private val api: TraceApiService,
+    private val httpClient: OkHttpClient,
     private val baseUrlHolder: DynamicBaseUrlHolder,
     private val historyDao: TraceHistoryDao,
     private val settingsStore: SettingsDataStore,
@@ -73,15 +88,20 @@ class TraceRepository(
     suspend fun extractFromLocalUri(
         contentResolver: ContentResolver,
         uri: Uri,
+        isImage: Boolean,
         mode: String,
         intervalSeconds: Double,
         sceneThreshold: Double,
         maxFrames: Int,
+        autoSearch: Boolean,
+        provider: String,
     ): JobResponseDto = withContext(Dispatchers.IO) {
-        val displayName = queryDisplayName(contentResolver, uri) ?: "clip.mp4"
-        val mime = contentResolver.getType(uri) ?: "video/mp4"
+        val fallbackName = if (isImage) "image.jpg" else "clip.mp4"
+        val fallbackMime = if (isImage) "image/jpeg" else "video/mp4"
+        val displayName = queryDisplayName(contentResolver, uri) ?: fallbackName
+        val mime = contentResolver.getType(uri) ?: fallbackMime
         val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: error("Could not read selected video file from device storage.")
+            ?: error("Could not read selected file from device storage.")
 
         val filePart = MultipartBody.Part.createFormData(
             name = "file",
@@ -97,9 +117,91 @@ class TraceRepository(
             maxFrames = maxFrames.toString().toRequestBody(textPlain),
             phashThreshold = "8".toRequestBody(textPlain),
             dhashThreshold = "10".toRequestBody(textPlain),
+            autoSearch = autoSearch.toString().toRequestBody(textPlain),
+            provider = provider.toRequestBody(textPlain),
         )
         recordHistory(job)
         job
+    }
+
+    suspend fun downloadMatchToDevice(
+        context: Context,
+        jobId: String,
+        match: SearchMatchDto,
+    ): SavedMediaResult = withContext(Dispatchers.IO) {
+        val url = resolveMediaUrl("/jobs/$jobId/matches/${match.id}/download")
+        val request = Request.Builder().url(url).get().build()
+
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                val errBody = response.body?.string()?.take(220).orEmpty()
+                error("Download failed (HTTP ${response.code}): ${errBody.ifBlank { "Source unavailable or blocked." }}")
+            }
+            val body = response.body ?: error("Empty download response from backend.")
+            val mime = (response.header("Content-Type") ?: "video/mp4").substringBefore(";").trim()
+            val isImage = mime.startsWith("image/")
+            val ext = when {
+                mime == "image/png" -> ".png"
+                mime == "image/webp" -> ".webp"
+                isImage -> ".jpg"
+                mime == "video/webm" -> ".webm"
+                else -> ".mp4"
+            }
+            val safeBase = match.title
+                .replace(Regex("[^a-zA-Z0-9_-]+"), "_")
+                .trim('_')
+                .take(40)
+                .ifBlank { match.id }
+            val filename = "TraceSama_${safeBase}_${System.currentTimeMillis() % 10000}$ext"
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val collection = if (isImage) {
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                } else {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                }
+                val relativeDir = if (isImage) {
+                    "${Environment.DIRECTORY_PICTURES}/TraceSama"
+                } else {
+                    "${Environment.DIRECTORY_MOVIES}/TraceSama"
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val destUri = resolver.insert(collection, values)
+                    ?: error("Could not create MediaStore entry on device.")
+                try {
+                    resolver.openOutputStream(destUri)?.use { out ->
+                        body.byteStream().copyTo(out)
+                    } ?: error("Could not write downloaded file to MediaStore.")
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(destUri, values, null, null)
+                } catch (t: Throwable) {
+                    resolver.delete(destUri, null, null)
+                    throw t
+                }
+                SavedMediaResult(
+                    displayName = filename,
+                    folderLabel = if (isImage) "Pictures/TraceSama" else "Movies/TraceSama",
+                )
+            } else {
+                val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: context.filesDir
+                val target = File(dir, filename)
+                target.outputStream().use { out ->
+                    body.byteStream().copyTo(out)
+                }
+                SavedMediaResult(
+                    displayName = filename,
+                    folderLabel = "Downloads",
+                )
+            }
+        }
     }
 
     suspend fun fetchJob(jobId: String): JobResponseDto {
@@ -138,7 +240,11 @@ class TraceRepository(
             ?: job.inputFilename?.takeIf { it.isNotBlank() }
             ?: job.sourceUrl?.take(64)
             ?: "Trace ${job.id.takeLast(6)}"
-        val sourceLabel = job.sourcePlatform ?: if (job.sourceType == "upload") "Local File" else "Video URL"
+        val sourceLabel = job.sourcePlatform ?: when (job.sourceType) {
+            "image" -> "Local Image"
+            "upload" -> "Local File"
+            else -> "Video URL"
+        }
         val extendedCount = job.matches.count { it.isExtendedCut }
 
         historyDao.upsert(

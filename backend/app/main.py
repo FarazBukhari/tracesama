@@ -11,7 +11,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.config import Settings, get_settings, mask_proxy_url
 from app.db import JobStore
-from app.media import check_binary_available
+from app.media import MediaPipelineError, check_binary_available
 from app.models import (
     EgressCheckResponse,
     ExtractionMode,
@@ -128,7 +128,24 @@ def create_app(
             if isinstance(upload, StarletteUploadFile) and upload.filename:
                 safe_name = Path(upload.filename).name
                 work_dir = runner.job_dir(job_id)
-                ext = Path(safe_name).suffix or ".mp4"
+                ext = Path(safe_name).suffix.lower() or ".mp4"
+                upload_mime = (upload.content_type or "").lower()
+                is_image = upload_mime.startswith("image/") or ext in {
+                    ".jpg",
+                    ".jpeg",
+                    ".png",
+                    ".webp",
+                    ".bmp",
+                    ".heic",
+                }
+                auto_search = str(form.get("auto_search") or "false").lower() in {
+                    "1",
+                    "true",
+                    "yes",
+                }
+                requested_provider = str(
+                    form.get("provider") or active_settings.default_search_provider
+                )
                 saved_path = work_dir / f"upload{ext}"
 
                 max_bytes = active_settings.max_upload_mb * 1024 * 1024
@@ -147,6 +164,29 @@ def create_app(
                                 detail=f"Upload exceeds limit of {active_settings.max_upload_mb} MB.",
                             )
                         out_fp.write(chunk)
+
+                if is_image:
+                    job = store.create_job(
+                        job_id=job_id,
+                        source_type=SourceType.IMAGE,
+                        source_url=None,
+                        source_platform="Local Image",
+                        input_filename=safe_name,
+                        extraction_mode=mode,
+                        interval_seconds=interval_seconds,
+                        scene_threshold=scene_threshold,
+                        max_frames=1,
+                        phash_threshold=phash_threshold,
+                        dhash_threshold=dhash_threshold,
+                    )
+                    background_tasks.add_task(
+                        runner.run_image_job,
+                        job_id,
+                        local_image_path=saved_path,
+                        auto_search=auto_search,
+                        requested_provider=requested_provider,
+                    )
+                    return job
 
                 job = store.create_job(
                     job_id=job_id,
@@ -239,6 +279,24 @@ def create_app(
         if frame_path is None or not frame_path.is_file():
             raise HTTPException(status_code=404, detail="Keyframe image not found.")
         return FileResponse(frame_path, media_type="image/jpeg")
+
+    @app.get("/jobs/{job_id}/matches/{match_id}/download")
+    async def download_match(job_id: str, match_id: str) -> FileResponse:
+        try:
+            file_path, filename, media_type = await runner.download_match_media(
+                job_id, match_id
+            )
+        except MediaPipelineError as exc:
+            status = 404 if exc.code == "MATCH_NOT_FOUND" else 502
+            raise HTTPException(
+                status_code=status,
+                detail={"code": exc.code, "message": exc.message, "hint": exc.hint},
+            ) from exc
+        return FileResponse(
+            file_path,
+            media_type=media_type,
+            filename=filename,
+        )
 
     @app.post("/jobs/{job_id}/search", response_model=JobResponse, status_code=202)
     async def search_job_frames(

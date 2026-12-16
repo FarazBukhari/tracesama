@@ -38,6 +38,8 @@ interface TraceApiService {
         @Part("max_frames") maxFrames: RequestBody,
         @Part("phash_threshold") phashThreshold: RequestBody,
         @Part("dhash_threshold") dhashThreshold: RequestBody,
+        @Part("auto_search") autoSearch: RequestBody,
+        @Part("provider") provider: RequestBody,
     ): JobResponseDto
 
     @GET("jobs/{id}")
@@ -109,14 +111,15 @@ object TraceApiFactory {
         explicitNulls = false
     }
 
-    fun create(baseUrlHolder: DynamicBaseUrlHolder): TraceApiService {
-        val client = OkHttpClient.Builder()
+    fun createHttpClient(baseUrlHolder: DynamicBaseUrlHolder): OkHttpClient =
+        OkHttpClient.Builder()
             .addInterceptor(baseUrlHolder.interceptor)
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(120, TimeUnit.SECONDS)
+            .readTimeout(180, TimeUnit.SECONDS)
+            .writeTimeout(180, TimeUnit.SECONDS)
             .build()
 
+    fun create(baseUrlHolder: DynamicBaseUrlHolder, client: OkHttpClient = createHttpClient(baseUrlHolder)): TraceApiService {
         val retrofit = Retrofit.Builder()
             .baseUrl("http://localhost:8000/")
             .client(client)

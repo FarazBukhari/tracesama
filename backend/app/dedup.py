@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 
 import imagehash
@@ -33,6 +34,34 @@ def compute_frame_hashes(image_path: Path) -> tuple[imagehash.ImageHash, imageha
         p_hash = imagehash.phash(rgb)
         d_hash = imagehash.dhash(rgb)
         return p_hash, d_hash, width, height
+
+
+def compare_image_bytes_to_phashes(
+    image_bytes: bytes,
+    reference_phashes: list[str],
+) -> int | None:
+    """
+    Compute the minimum pHash Hamming distance between an external candidate image
+    (e.g., matched video thumbnail) and the job's input keyframes.
+    """
+    if not image_bytes or not reference_phashes:
+        return None
+    try:
+        with Image.open(BytesIO(image_bytes)) as img:
+            candidate_hash = imagehash.phash(img.convert("RGB"))
+    except Exception:
+        return None
+
+    min_dist: int | None = None
+    for hex_str in reference_phashes:
+        try:
+            ref_hash = imagehash.hex_to_hash(hex_str)
+            dist = int(candidate_hash - ref_hash)
+            if min_dist is None or dist < min_dist:
+                min_dist = dist
+        except Exception:
+            continue
+    return min_dist
 
 
 def deduplicate_keyframes(

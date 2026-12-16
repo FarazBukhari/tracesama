@@ -49,6 +49,9 @@ class RawSearchHit:
     thumbnail_url: str | None = None
     matched_duration_seconds: float | None = None
     confidence_note: str | None = None
+    is_playable: bool | None = None
+    visual_hamming_distance: int | None = None
+    is_verified_visual: bool = False
 
 
 def canonicalize_url(url: str) -> str:
@@ -115,11 +118,14 @@ def compute_rank_score(
     duration_delta_seconds: float | None,
     matched_frame_hits: int,
     has_thumbnail: bool,
+    *,
+    is_playable: bool | None = None,
+    is_verified_visual: bool = False,
 ) -> float:
     """
     Deterministic ranking score that prioritizes potential extended versions
-    (matched_duration > input_duration), followed by exact matches, unknown
-    durations, and finally shorter clips.
+    (matched_duration > input_duration), verified visual/playable matches,
+    followed by exact matches, unknown durations, and finally shorter clips.
     """
     if classification == DurationClassification.EXTENDED_CUT:
         # Reward clear extensions strongly; cap delta bonus at +600s so multi-hour
@@ -137,7 +143,9 @@ def compute_rank_score(
 
     multi_frame_bonus = min(max(matched_frame_hits - 1, 0), 5) * 25.0
     thumb_bonus = 5.0 if has_thumbnail else 0.0
-    return round(base + multi_frame_bonus + thumb_bonus, 2)
+    verified_bonus = 120.0 if is_verified_visual else 0.0
+    liveness_adjust = 40.0 if is_playable is True else (-500.0 if is_playable is False else 0.0)
+    return round(base + multi_frame_bonus + thumb_bonus + verified_bonus + liveness_adjust, 2)
 
 
 def rank_and_deduplicate_matches(
@@ -182,6 +190,8 @@ def rank_and_deduplicate_matches(
             duration_delta_seconds=delta,
             matched_frame_hits=frame_hits,
             has_thumbnail=bool(hit.thumbnail_url),
+            is_playable=hit.is_playable,
+            is_verified_visual=hit.is_verified_visual,
         )
         note = hit.confidence_note
         if frame_hits > 1:
@@ -214,6 +224,9 @@ def rank_and_deduplicate_matches(
                 provider=hit.provider,
                 confidence_note=note,
                 rank_score=score,
+                is_playable=hit.is_playable,
+                visual_hamming_distance=hit.visual_hamming_distance,
+                is_verified_visual=hit.is_verified_visual,
             )
         )
 

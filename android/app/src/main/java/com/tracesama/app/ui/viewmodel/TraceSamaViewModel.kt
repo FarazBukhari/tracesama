@@ -1,6 +1,7 @@
 package com.tracesama.app.ui.viewmodel
 
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -12,6 +13,7 @@ import com.tracesama.app.data.remote.ExtractUrlRequestDto
 import com.tracesama.app.data.remote.HealthDto
 import com.tracesama.app.data.remote.JobErrorDto
 import com.tracesama.app.data.remote.JobResponseDto
+import com.tracesama.app.data.remote.SearchMatchDto
 import com.tracesama.app.data.repository.TraceRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,6 +35,7 @@ data class TraceUiState(
     val urlInput: String = "",
     val selectedLocalUri: Uri? = null,
     val selectedLocalFilename: String? = null,
+    val selectedLocalIsImage: Boolean = false,
     val extractionMode: String = "scene",
     val intervalSeconds: Float = 2.0f,
     val sceneThreshold: Float = 0.35f,
@@ -42,6 +45,9 @@ data class TraceUiState(
     val inspectedFrameId: String? = null,
     val selectedFrameIds: Set<String> = emptySet(),
     val resultsFilter: ResultsFilter = ResultsFilter.ALL,
+    val downloadingMatchIds: Set<String> = emptySet(),
+    val downloadedMatchIds: Set<String> = emptySet(),
+    val downloadNotice: String? = null,
     val isSubmitting: Boolean = false,
     val isCheckingEgress: Boolean = false,
     val isCheckingHealth: Boolean = false,
@@ -123,16 +129,20 @@ class TraceSamaViewModel(
         }
     }
 
-    fun selectLocalVideo(uri: Uri?, displayName: String?) {
+    fun selectLocalMedia(uri: Uri?, displayName: String?, isImage: Boolean) {
         _uiState.update {
             it.copy(
                 selectedLocalUri = uri,
                 selectedLocalFilename = displayName,
+                selectedLocalIsImage = uri != null && isImage,
                 urlInput = if (uri != null) "" else it.urlInput,
                 transientError = null,
             )
         }
     }
+
+    fun selectLocalVideo(uri: Uri?, displayName: String?) =
+        selectLocalMedia(uri, displayName, isImage = false)
 
     fun setExtractionMode(mode: String) {
         _uiState.update { it.copy(extractionMode = mode) }
@@ -224,10 +234,13 @@ class TraceSamaViewModel(
                     repository.extractFromLocalUri(
                         contentResolver = contentResolver,
                         uri = localUri,
+                        isImage = state.selectedLocalIsImage,
                         mode = state.extractionMode,
                         intervalSeconds = state.intervalSeconds.toDouble(),
                         sceneThreshold = state.sceneThreshold.toDouble(),
                         maxFrames = state.maxFrames,
+                        autoSearch = state.selectedLocalIsImage,
+                        provider = state.searchProvider,
                     )
                 } else {
                     repository.extractFromUrl(
@@ -242,12 +255,54 @@ class TraceSamaViewModel(
                 }
                 applyJobSnapshot(created)
                 _uiState.update { it.copy(isSubmitting = false) }
-                beginPolling(created.id, navigateOnReady = true, navigateOnComplete = false)
+                val isDirectImageSearch = localUri != null && state.selectedLocalIsImage
+                beginPolling(
+                    jobId = created.id,
+                    navigateOnReady = !isDirectImageSearch,
+                    navigateOnComplete = isDirectImageSearch,
+                )
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
                         isSubmitting = false,
                         transientError = mapNetworkThrowable(t),
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadMatch(context: Context, match: SearchMatchDto) {
+        val jobId = _uiState.value.activeJob?.id ?: return
+        if (match.id in _uiState.value.downloadingMatchIds) return
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    downloadingMatchIds = it.downloadingMatchIds + match.id,
+                    downloadNotice = null,
+                    transientError = null,
+                )
+            }
+            try {
+                val saved = repository.downloadMatchToDevice(context, jobId, match)
+                _uiState.update {
+                    it.copy(
+                        downloadingMatchIds = it.downloadingMatchIds - match.id,
+                        downloadedMatchIds = it.downloadedMatchIds + match.id,
+                        downloadNotice = "Saved ${saved.displayName} to ${saved.folderLabel}",
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        downloadingMatchIds = it.downloadingMatchIds - match.id,
+                        transientError = JobErrorDto(
+                            code = "DOWNLOAD_FAILED",
+                            message = t.localizedMessage ?: "Failed to download matched source.",
+                            hint = "Check that the matched URL is live (not mock) and that Tailscale egress / cookies.txt are active.",
+                            retryable = false,
+                        ),
                     )
                 }
             }

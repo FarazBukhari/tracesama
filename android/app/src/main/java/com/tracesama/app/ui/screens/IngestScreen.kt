@@ -13,12 +13,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,12 +33,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesomeMotion
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MovieFilter
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -78,7 +84,7 @@ private val SupportedPlatforms = listOf("Instagram", "Threads", "X", "YouTube", 
 fun IngestScreen(
     state: TraceUiState,
     onUrlChanged: (String) -> Unit,
-    onLocalVideoPicked: (Uri?, String?) -> Unit,
+    onLocalMediaPicked: (Uri?, String?, Boolean) -> Unit,
     onModeChanged: (String) -> Unit,
     onIntervalChanged: (Float) -> Unit,
     onSceneThresholdChanged: (Float) -> Unit,
@@ -91,19 +97,31 @@ fun IngestScreen(
     val clipboard = LocalClipboardManager.current
     val primaryInteraction = remember { MutableInteractionSource() }
 
+    fun queryName(uri: Uri, fallback: String): String {
+        var name = fallback
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) name = cursor.getString(idx) ?: name
+                }
+            }
+        return name
+    }
+
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            var name = "selected_video.mp4"
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        if (idx >= 0) name = cursor.getString(idx) ?: name
-                    }
-                }
-            onLocalVideoPicked(uri, name)
+            onLocalMediaPicked(uri, queryName(uri, "selected_video.mp4"), false)
+        }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onLocalMediaPicked(uri, queryName(uri, "selected_image.jpg"), true)
         }
     }
 
@@ -270,53 +288,98 @@ fun IngestScreen(
                 }
 
                 if (state.selectedLocalFilename != null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        StatusBadge(
-                            label = state.selectedLocalFilename,
-                            tone = BadgeTone.CYAN,
-                            icon = Icons.Rounded.UploadFile,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        IconButton(onClick = { onLocalVideoPicked(null, null) }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Remove selected video file",
-                                tint = TraceColors.InkSecondary,
+                    Column(verticalArrangement = Arrangement.spacedBy(TraceSpacing.Xs)) {
+                        if (state.selectedLocalIsImage && state.selectedLocalUri != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(16f / 9f)
+                                    .clip(TraceShapes.Control)
+                            ) {
+                                AsyncImage(
+                                    model = state.selectedLocalUri,
+                                    contentDescription = "Selected image for reverse lookup",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            StatusBadge(
+                                label = state.selectedLocalFilename,
+                                tone = if (state.selectedLocalIsImage) BadgeTone.AMBER else BadgeTone.CYAN,
+                                icon = if (state.selectedLocalIsImage) Icons.Rounded.Image else Icons.Rounded.UploadFile,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
+                            IconButton(onClick = { onLocalMediaPicked(null, null, false) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Remove selected media file",
+                                    tint = TraceColors.InkSecondary,
+                                )
+                            }
                         }
                     }
                 } else {
-                    OutlinedButton(
-                        onClick = { videoPicker.launch(arrayOf("video/*")) },
-                        shape = TraceShapes.Control,
-                        border = BorderStroke(1.dp, TraceColors.HairlineStrong),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = TraceSpacing.MinTouchTarget),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(TraceSpacing.Xs),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.UploadFile,
-                            contentDescription = null,
-                            tint = TraceColors.InkPrimary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.size(8.dp))
-                        Text(
-                            text = "Pick Local Video File",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = TraceColors.InkPrimary,
-                        )
+                        OutlinedButton(
+                            onClick = { videoPicker.launch(arrayOf("video/*")) },
+                            shape = TraceShapes.Control,
+                            border = BorderStroke(1.dp, TraceColors.HairlineStrong),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = TraceSpacing.MinTouchTarget),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.UploadFile,
+                                contentDescription = null,
+                                tint = TraceColors.InkPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(
+                                text = "Pick Video",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = TraceColors.InkPrimary,
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = { imagePicker.launch(arrayOf("image/*")) },
+                            shape = TraceShapes.Control,
+                            border = BorderStroke(1.dp, TraceColors.AmberBorder),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = TraceSpacing.MinTouchTarget),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Image,
+                                contentDescription = null,
+                                tint = TraceColors.AmberBright,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(
+                                text = "Pick Image",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = TraceColors.AmberBright,
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Extraction pipeline controls
-        TactileSurfaceCard(containerColor = TraceColors.Surface) {
+        // Extraction pipeline controls (hidden for direct single-image lookup)
+        if (!state.selectedLocalIsImage) {
+            TactileSurfaceCard(containerColor = TraceColors.Surface) {
             Column(verticalArrangement = Arrangement.spacedBy(TraceSpacing.Md)) {
                 Text(
                     text = "Keyframe extraction",
@@ -486,10 +549,17 @@ fun IngestScreen(
                 }
             }
         }
+        }
 
         // Thumb-zone primary CTA
         val canStart = !state.isSubmitting && !state.isJobRunning &&
             (state.urlInput.isNotBlank() || state.selectedLocalUri != null)
+        val ctaLabel = when {
+            state.isSubmitting || state.isJobRunning ->
+                if (state.selectedLocalIsImage) "Searching Image Source…" else "Extracting Keyframes…"
+            state.selectedLocalIsImage -> "Find Source from Image"
+            else -> "Extract Keyframes"
+        }
 
         Button(
             onClick = onExtractClick,
@@ -508,13 +578,13 @@ fun IngestScreen(
                 .tactilePressScale(primaryInteraction),
         ) {
             Icon(
-                imageVector = Icons.Rounded.AutoAwesomeMotion,
+                imageVector = if (state.selectedLocalIsImage) Icons.Rounded.ImageSearch else Icons.Rounded.AutoAwesomeMotion,
                 contentDescription = null,
                 modifier = Modifier.size(20.dp),
             )
             Spacer(modifier = Modifier.size(10.dp))
             Text(
-                text = if (state.isSubmitting || state.isJobRunning) "Extracting Keyframes…" else "Extract Keyframes",
+                text = ctaLabel,
                 style = MaterialTheme.typography.labelLarge,
             )
         }

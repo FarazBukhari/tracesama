@@ -26,6 +26,7 @@ class JobStatus(str, Enum):
 class SourceType(str, Enum):
     URL = "url"
     UPLOAD = "upload"
+    IMAGE = "image"
 
 
 class DurationClassification(str, Enum):
@@ -89,6 +90,9 @@ class SearchMatchModel(BaseModel):
     provider: str
     confidence_note: str | None = None
     rank_score: float = 0.0
+    is_playable: bool | None = None
+    visual_hamming_distance: int | None = None
+    is_verified_visual: bool = False
 
 
 class JobErrorModel(BaseModel):

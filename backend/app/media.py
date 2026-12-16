@@ -12,6 +12,7 @@ from pathlib import Path
 from app.config import Settings, mask_proxy_url
 from app.dedup import CandidateFrame
 from app.models import ExtractionMode
+from PIL import Image, ImageOps
 
 _SHOWINFO_PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 
@@ -135,6 +136,20 @@ def classify_ytdlp_error(stderr: str, cookies_present: bool) -> MediaPipelineErr
     )
 
 
+def _ytdlp_js_runtime_args() -> list[str]:
+    """Pass an available JS runtime (deno/node/bun) so yt-dlp 2026+ extracts full YouTube formats."""
+    for runtime in ("deno", "node", "bun"):
+        found = resolve_binary(runtime)
+        if found:
+            return ["--js-runtimes", f"{runtime}:{found}"]
+    return []
+
+
+def _is_youtube_url(url: str) -> bool:
+    lower = url.lower()
+    return "youtube.com" in lower or "youtu.be" in lower
+
+
 def download_video_url(
     url: str,
     target_dir: Path,
@@ -161,86 +176,102 @@ def download_video_url(
 
     last_error: MediaPipelineError | None = None
     cookies_present = settings.cookies_file_exists()
+    js_args = _ytdlp_js_runtime_args()
+    # On YouTube, try unauthenticated first (avoids cookie-gated web format drops) and
+    # fall back to cookies only if YouTube asks for sign-in/age verification.
+    cookie_modes = (
+        [False, True]
+        if (cookies_present and _is_youtube_url(url))
+        else ([True, False] if cookies_present else [False])
+    )
 
     for proxy_url in attempts:
-        output_template = str(target_dir / "source.%(ext)s")
-        cmd = [
-            ytdlp_bin,
-            "--no-playlist",
-            "--no-warnings",
-            "--print-json",
-            "--max-filesize",
-            f"{settings.max_upload_mb}M",
-            "-f",
-            "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[ext=mp4]/b",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            output_template,
-        ]
-        if proxy_url:
-            cmd.extend(["--proxy", proxy_url])
-        if cookies_present:
-            cmd.extend(["--cookies", str(settings.cookies_file)])
-        cmd.append(url)
+        for use_cookies in cookie_modes:
+            output_template = str(target_dir / "source.%(ext)s")
+            cmd = [
+                ytdlp_bin,
+                "--no-playlist",
+                "--no-warnings",
+                "--print-json",
+                "--max-filesize",
+                f"{settings.max_upload_mb}M",
+                *js_args,
+                "-f",
+                "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*+ba/b",
+                "--merge-output-format",
+                "mp4",
+                "-o",
+                output_template,
+            ]
+            if proxy_url:
+                cmd.extend(["--proxy", proxy_url])
+            if use_cookies:
+                cmd.extend(["--cookies", str(settings.cookies_file)])
+            cmd.append(url)
 
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            last_error = MediaPipelineError(
-                code="DOWNLOAD_TIMEOUT",
-                message="Video download timed out after 120 seconds.",
-                hint="Check your Tailscale exit node connection speed or upload the clip locally.",
-                retryable=True,
-            )
-            continue
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                last_error = MediaPipelineError(
+                    code="DOWNLOAD_TIMEOUT",
+                    message="Video download timed out after 120 seconds.",
+                    hint="Check your Tailscale exit node connection speed or upload the clip locally.",
+                    retryable=True,
+                )
+                break
 
-        if proc.returncode != 0:
-            err = classify_ytdlp_error(proc.stderr, cookies_present)
-            last_error = err
-            if err.code == "PROXY_UNREACHABLE":
-                continue
-            raise err
-
-        metadata: dict[str, object] = {}
-        for line in reversed(proc.stdout.splitlines()):
-            line = line.strip()
-            if line.startswith("{") and line.endswith("}"):
-                try:
-                    metadata = json.loads(line)
+            if proc.returncode != 0:
+                err = classify_ytdlp_error(proc.stderr, cookies_present)
+                last_error = err
+                if err.code == "PROXY_UNREACHABLE":
                     break
-                except json.JSONDecodeError:
-                    pass
+                # Retry alternate cookie mode on format-unavailable or auth-required
+                if len(cookie_modes) > 1 and use_cookies == cookie_modes[0] and (
+                    err.code == "AUTH_REQUIRED"
+                    or "requested format is not available" in proc.stderr.lower()
+                ):
+                    continue
+                raise err
 
-        video_files = sorted(
-            [p for p in target_dir.glob("source.*") if p.is_file() and p.suffix != ".part"],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if not video_files:
-            raise MediaPipelineError(
-                code="DOWNLOAD_EMPTY",
-                message="yt-dlp finished without writing a video file.",
-                retryable=True,
+            metadata: dict[str, object] = {}
+            for line in reversed(proc.stdout.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        metadata = json.loads(line)
+                        break
+                    except json.JSONDecodeError:
+                        pass
+
+            video_files = sorted(
+                [p for p in target_dir.glob("source.*") if p.is_file() and p.suffix != ".part"],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
             )
+            if not video_files:
+                raise MediaPipelineError(
+                    code="DOWNLOAD_EMPTY",
+                    message="yt-dlp finished without writing a video file.",
+                    retryable=True,
+                )
 
-        duration = metadata.get("duration")
-        parsed_duration = float(duration) if isinstance(duration, (int, float)) else None
-        title = metadata.get("title")
-        parsed_title = str(title).strip() if isinstance(title, str) and title.strip() else None
+            duration = metadata.get("duration")
+            parsed_duration = float(duration) if isinstance(duration, (int, float)) else None
+            title = metadata.get("title")
+            parsed_title = str(title).strip() if isinstance(title, str) and title.strip() else None
 
-        return DownloadedMedia(
-            video_path=video_files[0],
-            title=parsed_title,
-            duration_seconds=parsed_duration,
-            proxy_used=mask_proxy_url(proxy_url),
-        )
+            return DownloadedMedia(
+                video_path=video_files[0],
+                title=parsed_title,
+                duration_seconds=parsed_duration,
+                proxy_used=mask_proxy_url(proxy_url),
+            )
 
     assert last_error is not None
     raise last_error
@@ -271,19 +302,31 @@ def probe_local_duration(video_path: Path) -> float | None:
         return None
 
 
-def probe_remote_duration(url: str, settings: Settings) -> float | None:
+@dataclass(frozen=True)
+class RemoteMediaProbe:
+    is_playable: bool | None
+    duration_seconds: float | None
+    thumbnail_url: str | None
+
+
+def probe_remote_media(url: str, settings: Settings) -> RemoteMediaProbe:
     """
     Lightweight metadata-only probe via yt-dlp --dump-json routed through
-    the active outbound proxy so matched URLs can be compared against input length.
+    the active outbound proxy so matched URLs can be checked for availability,
+    exact duration, and thumbnail URL for perceptual verification.
     """
     ytdlp_bin = resolve_binary("yt-dlp")
     if not ytdlp_bin:
-        return None
+        return RemoteMediaProbe(None, None, None)
 
     proxies = settings.proxy_candidates()
     attempts: list[str | None] = list(proxies) if proxies else [None]
     if proxies and settings.allow_direct_fallback:
         attempts.append(None)
+
+    js_args = _ytdlp_js_runtime_args()
+    cookies_present = settings.cookies_file_exists()
+    use_cookies = cookies_present and not _is_youtube_url(url)
 
     for proxy_url in attempts:
         cmd = [
@@ -294,10 +337,11 @@ def probe_remote_duration(url: str, settings: Settings) -> float | None:
             "--dump-json",
             "--socket-timeout",
             "8",
+            *js_args,
         ]
         if proxy_url:
             cmd.extend(["--proxy", proxy_url])
-        if settings.cookies_file_exists():
+        if use_cookies:
             cmd.extend(["--cookies", str(settings.cookies_file)])
         cmd.append(url)
         try:
@@ -309,14 +353,51 @@ def probe_remote_duration(url: str, settings: Settings) -> float | None:
             try:
                 data = json.loads(proc.stdout.strip().splitlines()[0])
                 dur = data.get("duration")
-                if isinstance(dur, (int, float)) and dur > 0:
-                    return round(float(dur), 2)
+                parsed_dur = round(float(dur), 2) if isinstance(dur, (int, float)) and dur > 0 else None
+                thumb = data.get("thumbnail")
+                parsed_thumb = str(thumb).strip() if isinstance(thumb, str) and thumb.strip() else None
+                return RemoteMediaProbe(True, parsed_dur, parsed_thumb)
             except (json.JSONDecodeError, ValueError):
-                return None
-        # Only retry another proxy if the proxy itself failed
-        if "proxy" not in proc.stderr.lower() and "connection refused" not in proc.stderr.lower():
-            return None
-    return None
+                return RemoteMediaProbe(True, None, None)
+
+        lower_err = proc.stderr.lower()
+        if "proxy" in lower_err or "connection refused" in lower_err:
+            continue
+        if any(
+            marker in lower_err
+            for marker in (
+                "video unavailable",
+                "this video is not available",
+                "private video",
+                "has been removed",
+                "http error 404",
+            )
+        ):
+            return RemoteMediaProbe(False, None, None)
+        return RemoteMediaProbe(None, None, None)
+    return RemoteMediaProbe(None, None, None)
+
+
+def probe_remote_duration(url: str, settings: Settings) -> float | None:
+    return probe_remote_media(url, settings).duration_seconds
+
+
+def normalize_uploaded_image(source_path: Path, output_jpeg_path: Path, max_dim: int = 1280) -> tuple[int, int]:
+    """Orient and normalize an uploaded image into a clean RGB JPEG keyframe."""
+    output_jpeg_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with Image.open(source_path) as raw:
+            oriented = ImageOps.exif_transpose(raw).convert("RGB")
+            oriented.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            oriented.save(output_jpeg_path, format="JPEG", quality=92, optimize=True)
+            return oriented.size
+    except Exception as exc:
+        raise MediaPipelineError(
+            code="INVALID_IMAGE",
+            message="Could not decode the uploaded image.",
+            hint="Upload a valid JPG, PNG, or WebP image.",
+            retryable=False,
+        ) from exc
 
 
 def _run_ffmpeg_extract(

@@ -2,6 +2,7 @@ package com.tracesama.app.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,12 +12,9 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -25,14 +23,20 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCut
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SearchOff
+import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -68,6 +72,7 @@ fun ResultsScreen(
     state: TraceUiState,
     resolveImageUrl: (String) -> String,
     onFilterSelected: (ResultsFilter) -> Unit,
+    onDownloadMatch: (SearchMatchDto) -> Unit,
     onGoToWorkbench: () -> Unit,
     onRetrySearch: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -162,6 +167,16 @@ fun ResultsScreen(
             }
         }
 
+        state.downloadNotice?.let { notice ->
+            item(key = "download_notice") {
+                StatusBadge(
+                    label = notice,
+                    tone = BadgeTone.EMERALD,
+                    icon = Icons.Rounded.DownloadDone,
+                )
+            }
+        }
+
         state.transientError?.let { err ->
             item(key = "error") {
                 ErrorRecoveryCard(
@@ -197,7 +212,10 @@ fun ResultsScreen(
                 MatchResultCard(
                     match = match,
                     index = index,
+                    isDownloading = match.id in state.downloadingMatchIds,
+                    isDownloaded = match.id in state.downloadedMatchIds,
                     resolveImageUrl = resolveImageUrl,
+                    onDownload = { onDownloadMatch(match) },
                     onOpenUrl = { url ->
                         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
                         runCatching { context.startActivity(intent) }
@@ -213,7 +231,10 @@ fun ResultsScreen(
 private fun MatchResultCard(
     match: SearchMatchDto,
     index: Int,
+    isDownloading: Boolean,
+    isDownloaded: Boolean,
     resolveImageUrl: (String) -> String,
+    onDownload: () -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
     val reduced = LocalReducedMotion.current
@@ -250,6 +271,21 @@ private fun MatchResultCard(
                     label = match.platform,
                     tone = BadgeTone.NEUTRAL,
                 )
+                if (match.isVerifiedVisual) {
+                    val distSuffix = match.visualHammingDistance?.let { " Δ$it" }.orEmpty()
+                    StatusBadge(
+                        label = "Verified$distSuffix",
+                        tone = BadgeTone.EMERALD,
+                        icon = Icons.Rounded.Verified,
+                        tabular = true,
+                    )
+                } else if (match.isPlayable == false) {
+                    StatusBadge(
+                        label = "Unavailable",
+                        tone = BadgeTone.CRIMSON,
+                        icon = Icons.Rounded.WarningAmber,
+                    )
+                }
                 StatusBadge(
                     label = match.provider,
                     tone = BadgeTone.NEUTRAL,
@@ -315,28 +351,70 @@ private fun MatchResultCard(
                 matchedDurationSeconds = match.matchedDurationSeconds,
             )
 
-            // Action CTA
-            Button(
-                onClick = { onOpenUrl(match.matchedUrl) },
-                shape = TraceShapes.Control,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (match.isExtendedCut) TraceColors.Emerald else TraceColors.SurfaceHigh,
-                    contentColor = if (match.isExtendedCut) TraceColors.InkOnAccent else TraceColors.InkPrimary,
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = TraceSpacing.MinTouchTarget),
+            // Action CTAs: Download directly to phone Gallery + Open Source URL
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(TraceSpacing.Xs),
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.size(8.dp))
-                Text(
-                    text = if (match.isExtendedCut) "Open Extended Source" else "Open Matched URL",
-                    style = MaterialTheme.typography.labelLarge,
-                )
+                Button(
+                    onClick = onDownload,
+                    enabled = !isDownloading && match.isPlayable != false,
+                    shape = TraceShapes.Control,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isDownloaded || match.isExtendedCut) TraceColors.Emerald else TraceColors.Amber,
+                        contentColor = TraceColors.InkOnAccent,
+                        disabledContainerColor = TraceColors.SurfaceHigh,
+                        disabledContentColor = TraceColors.InkMuted,
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = TraceSpacing.MinTouchTarget),
+                ) {
+                    if (isDownloading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = TraceColors.InkPrimary,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        text = when {
+                            isDownloading -> "Saving…"
+                            isDownloaded -> "Saved"
+                            else -> "Download"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = { onOpenUrl(match.matchedUrl) },
+                    shape = TraceShapes.Control,
+                    border = BorderStroke(1.dp, TraceColors.HairlineStrong),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = TraceSpacing.MinTouchTarget),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = null,
+                        tint = TraceColors.InkPrimary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        text = "Open",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TraceColors.InkPrimary,
+                    )
+                }
             }
         }
     }

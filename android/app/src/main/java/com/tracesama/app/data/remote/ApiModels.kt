@@ -54,6 +54,9 @@ data class SearchMatchDto(
     val provider: String,
     @SerialName("confidence_note") val confidenceNote: String? = null,
     @SerialName("rank_score") val rankScore: Double = 0.0,
+    @SerialName("is_playable") val isPlayable: Boolean? = null,
+    @SerialName("visual_hamming_distance") val visualHammingDistance: Int? = null,
+    @SerialName("is_verified_visual") val isVerifiedVisual: Boolean = false,
 )
 
 @Serializable

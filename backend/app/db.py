@@ -82,6 +82,9 @@ CREATE TABLE IF NOT EXISTS matches (
     provider TEXT NOT NULL,
     confidence_note TEXT,
     rank_score REAL NOT NULL DEFAULT 0.0,
+    is_playable INTEGER,
+    visual_hamming_distance INTEGER,
+    is_verified_visual INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
 );
 
@@ -108,6 +111,19 @@ class JobStore:
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Lightweight backward-compatible migrations for existing local SQLite DBs
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(matches)").fetchall()
+            }
+            if "is_playable" not in cols:
+                conn.execute("ALTER TABLE matches ADD COLUMN is_playable INTEGER")
+            if "visual_hamming_distance" not in cols:
+                conn.execute("ALTER TABLE matches ADD COLUMN visual_hamming_distance INTEGER")
+            if "is_verified_visual" not in cols:
+                conn.execute(
+                    "ALTER TABLE matches ADD COLUMN is_verified_visual INTEGER NOT NULL DEFAULT 0"
+                )
 
     def create_job(
         self,
@@ -229,8 +245,9 @@ class JobStore:
                     title, thumbnail_url, input_duration_seconds,
                     matched_duration_seconds, duration_delta_seconds,
                     classification, is_extended_cut, provider,
-                    confidence_note, rank_score
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    confidence_note, rank_score,
+                    is_playable, visual_hamming_distance, is_verified_visual
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -250,10 +267,48 @@ class JobStore:
                         m.provider,
                         m.confidence_note,
                         m.rank_score,
+                        None if m.is_playable is None else (1 if m.is_playable else 0),
+                        m.visual_hamming_distance,
+                        1 if m.is_verified_visual else 0,
                     )
                     for m in matches
                 ],
             )
+
+    def get_match(self, job_id: str, match_id: str) -> SearchMatchModel | None:
+        with self._lock, self._connect() as conn:
+            mr = conn.execute(
+                "SELECT * FROM matches WHERE job_id = ? AND id = ?",
+                (job_id, match_id),
+            ).fetchone()
+            if mr is None:
+                return None
+            return self._row_to_match(mr)
+
+    @staticmethod
+    def _row_to_match(mr: sqlite3.Row) -> SearchMatchModel:
+        playable_raw = mr["is_playable"]
+        return SearchMatchModel(
+            id=mr["id"],
+            job_id=mr["job_id"],
+            source_frame_id=mr["source_frame_id"],
+            matched_url=mr["matched_url"],
+            platform=mr["platform"],
+            domain=mr["domain"],
+            title=mr["title"],
+            thumbnail_url=mr["thumbnail_url"],
+            input_duration_seconds=mr["input_duration_seconds"],
+            matched_duration_seconds=mr["matched_duration_seconds"],
+            duration_delta_seconds=mr["duration_delta_seconds"],
+            classification=DurationClassification(mr["classification"]),
+            is_extended_cut=bool(mr["is_extended_cut"]),
+            provider=mr["provider"],
+            confidence_note=mr["confidence_note"],
+            rank_score=mr["rank_score"],
+            is_playable=None if playable_raw is None else bool(playable_raw),
+            visual_hamming_distance=mr["visual_hamming_distance"],
+            is_verified_visual=bool(mr["is_verified_visual"]),
+        )
 
     def get_frame_file_path(self, job_id: str, frame_id: str) -> Path | None:
         with self._lock, self._connect() as conn:
@@ -316,27 +371,7 @@ class JobStore:
             for fr in frame_rows
         ]
 
-        matches = [
-            SearchMatchModel(
-                id=mr["id"],
-                job_id=mr["job_id"],
-                source_frame_id=mr["source_frame_id"],
-                matched_url=mr["matched_url"],
-                platform=mr["platform"],
-                domain=mr["domain"],
-                title=mr["title"],
-                thumbnail_url=mr["thumbnail_url"],
-                input_duration_seconds=mr["input_duration_seconds"],
-                matched_duration_seconds=mr["matched_duration_seconds"],
-                duration_delta_seconds=mr["duration_delta_seconds"],
-                classification=DurationClassification(mr["classification"]),
-                is_extended_cut=bool(mr["is_extended_cut"]),
-                provider=mr["provider"],
-                confidence_note=mr["confidence_note"],
-                rank_score=mr["rank_score"],
-            )
-            for mr in match_rows
-        ]
+        matches = [self._row_to_match(mr) for mr in match_rows]
 
         return JobResponse(
             id=row["id"],

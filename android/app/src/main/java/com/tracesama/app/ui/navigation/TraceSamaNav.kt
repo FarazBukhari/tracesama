@@ -165,7 +165,7 @@ fun TraceSamaRoot(viewModel: TraceSamaViewModel) {
                 IngestScreen(
                     state = state,
                     onUrlChanged = viewModel::updateUrlInput,
-                    onLocalVideoPicked = viewModel::selectLocalVideo,
+                    onLocalMediaPicked = viewModel::selectLocalMedia,
                     onModeChanged = viewModel::setExtractionMode,
                     onIntervalChanged = viewModel::setIntervalSeconds,
                     onSceneThresholdChanged = viewModel::setSceneThreshold,
@@ -197,6 +197,7 @@ fun TraceSamaRoot(viewModel: TraceSamaViewModel) {
                     state = state,
                     resolveImageUrl = viewModel::resolveMediaUrl,
                     onFilterSelected = viewModel::setResultsFilter,
+                    onDownloadMatch = { match -> viewModel.downloadMatch(context, match) },
                     onGoToWorkbench = { navigateTo(TraceDestination.Workbench.route) },
                     onRetrySearch = viewModel::triggerReverseSearch,
                     onOpenSettings = { navigateTo(TraceDestination.Settings.route) },
