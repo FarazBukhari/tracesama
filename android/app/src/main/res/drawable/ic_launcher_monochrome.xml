@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimal monochrome viewfinder + playhead for Android 13+ themed icons -->
+    <path
+        android:pathData="M31,40 L31,34 Q31,31 34,31 L40,31 M68,31 L74,31 Q77,31 77,34 L77,40 M31,68 L31,74 Q31,77 34,77 L40,77 M68,77 L74,77 Q77,77 77,74 L77,68"
+        android:strokeWidth="3.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M27,54 L46,54 M62,54 L81,54"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M54,46 L62,54 L54,62 L46,54 Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M54,36 L54,72"
+        android:strokeWidth="2.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+</vector>

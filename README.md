@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" alt="TraceSama Logo" width="128" height="128" />
+</p>
+
 # TraceSama
 
 Self-hosted personal video tracing suite (**Android Kotlin + Jetpack Compose** client and **Python FastAPI** backend) designed to extract deduplicated keyframes from short social clips and locate original sources or **extended cuts** (`matched_duration > input_duration`).

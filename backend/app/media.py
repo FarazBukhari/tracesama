@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,8 +42,20 @@ class DownloadedMedia:
     proxy_used: str | None
 
 
+def resolve_binary(name: str) -> str | None:
+    """Resolve an executable in the active Python venv first, then system PATH."""
+    venv_candidate = Path(sys.executable).resolve().parent / name
+    if venv_candidate.is_file() and os.access(venv_candidate, os.X_OK):
+        return str(venv_candidate)
+    # Also check non-resolved sys.executable parent (for symlinked venv python binaries)
+    raw_venv_candidate = Path(sys.executable).parent / name
+    if raw_venv_candidate.is_file() and os.access(raw_venv_candidate, os.X_OK):
+        return str(raw_venv_candidate)
+    return shutil.which(name)
+
+
 def check_binary_available(name: str) -> bool:
-    return shutil.which(name) is not None
+    return resolve_binary(name) is not None
 
 
 def classify_ytdlp_error(stderr: str, cookies_present: bool) -> MediaPipelineError:
@@ -130,7 +144,8 @@ def download_video_url(
     Download a social video via yt-dlp routed strictly through the configured
     Tailscale/fallback proxy chain and optional cookies.txt.
     """
-    if not check_binary_available("yt-dlp"):
+    ytdlp_bin = resolve_binary("yt-dlp")
+    if not ytdlp_bin:
         raise MediaPipelineError(
             code="MISSING_DEPENDENCY",
             message="yt-dlp is not installed on the backend server.",
@@ -150,7 +165,7 @@ def download_video_url(
     for proxy_url in attempts:
         output_template = str(target_dir / "source.%(ext)s")
         cmd = [
-            "yt-dlp",
+            ytdlp_bin,
             "--no-playlist",
             "--no-warnings",
             "--print-json",
@@ -233,10 +248,11 @@ def download_video_url(
 
 def probe_local_duration(video_path: Path) -> float | None:
     """Probe exact video duration in seconds using ffprobe."""
-    if not check_binary_available("ffprobe"):
+    ffprobe_bin = resolve_binary("ffprobe")
+    if not ffprobe_bin:
         return None
     cmd = [
-        "ffprobe",
+        ffprobe_bin,
         "-v",
         "error",
         "-show_entries",
@@ -260,7 +276,8 @@ def probe_remote_duration(url: str, settings: Settings) -> float | None:
     Lightweight metadata-only probe via yt-dlp --dump-json routed through
     the active outbound proxy so matched URLs can be compared against input length.
     """
-    if not check_binary_available("yt-dlp"):
+    ytdlp_bin = resolve_binary("yt-dlp")
+    if not ytdlp_bin:
         return None
 
     proxies = settings.proxy_candidates()
@@ -270,7 +287,7 @@ def probe_remote_duration(url: str, settings: Settings) -> float | None:
 
     for proxy_url in attempts:
         cmd = [
-            "yt-dlp",
+            ytdlp_bin,
             "--no-playlist",
             "--no-warnings",
             "--skip-download",
@@ -311,9 +328,10 @@ def _run_ffmpeg_extract(
     for existing in frames_dir.glob("cand_*.jpg"):
         existing.unlink(missing_ok=True)
 
+    ffmpeg_bin = resolve_binary("ffmpeg") or "ffmpeg"
     output_pattern = str(frames_dir / "cand_%04d.jpg")
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-hide_banner",
         "-loglevel",
         "info",

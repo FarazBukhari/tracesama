@@ -53,6 +53,7 @@ def test_health_endpoint(tmp_path: Path) -> None:
         assert resp.status_code == 200
         body = resp.json()
         assert body["status"] == "ok"
+        assert body["yt_dlp_available"] is True
         assert body["outbound_proxy_configured"] is True
         assert "mock" in body["available_providers"]
 
